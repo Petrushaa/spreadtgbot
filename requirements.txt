@@ -1,0 +1,5 @@
+ccxt
+aiogram
+python-dotenv
+pytest
+aiosqlite

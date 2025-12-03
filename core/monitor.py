@@ -8,7 +8,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 logger = logging.getLogger(__name__)
 
 async def calculate_spreads():
-    tickers = await exchange_manager.fetch_all_tickers()
+    tickers, active_exchanges = await exchange_manager.fetch_all_tickers()
     
     # asset_map: { base_asset: { exchange_id: ticker_info } }
     asset_map = {}
@@ -61,127 +61,128 @@ async def calculate_spreads():
                     }
                 })
                 
-    return spreads
+    return spreads, active_exchanges
 
 async def monitor_loop(bot_send_callback):
     await exchange_manager.load_markets()
-    # Track notified spreads per user: {user_id: set((asset, buy_exchange, sell_exchange))}
+    # Track notified spreads per user: {user_id: {asset: {'fails': count, 'pair': (e1, e2)}}}
     sent_notifications = {}
+    MISSING_THRESHOLD = 5 # Увеличиваем до 5 (ок. 25-30 сек) для надежности
     
     while True:
         try:
             logger.info("Проверка спредов...")
-            spreads = await calculate_spreads()
+            spreads, active_exchanges = await calculate_spreads()
             users = await get_all_active_users()
             
             for user in users:
                 user_id = user['user_id']
                 if user_id not in sent_notifications:
-                    sent_notifications[user_id] = set()
+                    sent_notifications[user_id] = {}
                 
                 user_exchanges = set(user['exchanges'])
-                current_matching_keys = set()
+                HYSTERESIS_BUFFER = 0.3  
                 
+                # 1. Группируем лучшие спреды по активу для текущего пользователя
+                best_spreads_per_asset = {}
                 for spread in spreads:
                     e1, e2 = spread['exchanges']
-                    
-                    # Фильтр по биржам
                     if e1 not in user_exchanges or e2 not in user_exchanges:
                         continue
                         
-                    # Фильтр по проценту спреда
-                    if spread['spread_pct'] < user['min_spread']:
-                        continue
-                        
-                    # Фильтр по минимальному порогу максимального размера позиции
-                    m1 = spread['max_costs'].get(e1, 0)
-                    m2 = spread['max_costs'].get(e2, 0)
-                    
-                    if user['max_position_size'] > 0:
-                        if m1 < user['max_position_size'] or m2 < user['max_position_size']:
+                    asset = spread['asset']
+                    # Фильтр по объему (только для MEXC)
+                    if user['max_position_size'] > 0 and 'mexc' in [e1, e2]:
+                        m1 = spread['max_costs'].get(e1, 0)
+                        m2 = spread['max_costs'].get(e2, 0)
+                        if (e1 == 'mexc' and m1 < user['max_position_size']) or \
+                           (e2 == 'mexc' and m2 < user['max_position_size']):
                             continue
+                                
+                    if asset not in best_spreads_per_asset or spread['spread_pct'] > best_spreads_per_asset[asset]['spread_pct']:
+                        best_spreads_per_asset[asset] = spread
+                
+                # 2. Обрабатываем текущие спреды и новые уведомления
+                for asset, spread in best_spreads_per_asset.items():
+                    e1, e2 = spread['exchanges']
+                    state = sent_notifications[user_id].get(asset)
+                    is_notified = state is not None
                     
-                    # Фильтр по минимальному порогу максимального размера позиции
-                    # ТЕПЕРЬ: Применяется только если в спреде участвует MEXC
-                    m1 = spread['max_costs'].get(e1, 0)
-                    m2 = spread['max_costs'].get(e2, 0)
+                    # Порог с учетом гистерезиса
+                    threshold = user['min_spread'] - (HYSTERESIS_BUFFER if is_notified else 0)
                     
-                    if user['max_position_size'] > 0:
-                        if 'mexc' in [e1, e2]:
-                            if e1 == 'mexc' and m1 < user['max_position_size']:
-                                continue
-                            if e2 == 'mexc' and m2 < user['max_position_size']:
-                                continue
-                    
-                    # Ключ для уникальной идентификации спреда
-                    spread_key = (spread['asset'], e1, e2)
-                    current_matching_keys.add(spread_key)
-                    
-                    # Если еще не уведомляли об ЭТОМ активно текущем спреде
-                    if spread_key not in sent_notifications[user_id]:
-                        # Получаем информацию о фандинге
-                        f1 = await exchange_manager.fetch_funding_info(e1, spread['symbols'][0])
-                        f2 = await exchange_manager.fetch_funding_info(e2, spread['symbols'][1])
-                        
-                        # Формируем обзор всех бирж с иконками
-                        from core.exchange_manager import EXCHANGE_ICONS
-                        overview_list = []
-                        for eid, price in sorted(spread['all_prices'].items(), key=lambda x: x[1]):
-                            icon = EXCHANGE_ICONS.get(eid, "🔸")
-                            overview_list.append(f"{icon} {eid.upper()}: ${price:,.4f}")
-                        overview = "\n".join(overview_list)
-                        
-                        msg = (
-                            f"📈 <b><code>{spread['asset']}</code> | Спред: {spread['spread_pct']:.2f}%</b>\n"
-                            f"🔹 <b>Long</b>  {e1.upper()}: <b>${spread['buy_price']:,.4f}</b>\n"
-                            f"🔸 <b>Short</b> {e2.upper()}: <b>${spread['sell_price']:,.4f}</b>\n\n"
-                        )
-                        
-                        if f1:
-                            interval = f1.get('interval') or '8H'
-                            msg += f"🌕 <b>Funding {e1.upper()}</b>: <code>{f1['rate']:.4f}%</code> | <b>{interval}</b>\n"
-                        if f2:
-                            interval = f2.get('interval') or '8H'
-                            msg += f"🌘 <b>Funding {e2.upper()}</b>: <code>{f2['rate']:.4f}%</code> | <b>{interval}</b>\n"
+                    if spread['spread_pct'] >= threshold:
+                        if not is_notified:
+                            # Новое уведомление
+                            f1 = await exchange_manager.fetch_funding_info(e1, spread['symbols'][0])
+                            f2 = await exchange_manager.fetch_funding_info(e2, spread['symbols'][1])
                             
-                        # Секция доп. инфо: теперь только MEXC, если он есть
-                        extra_info = ""
-                        if 'mexc' in [e1, e2]:
-                            mexc_limit = m1 if e1 == 'mexc' else m2
-                            extra_info = (
-                                f"\n🔍 <b>ДОПОЛНИТЕЛЬНАЯ ИНФА:</b>\n"
-                                f"⚖️ <b>Макс размер MEXC</b>: <code>${mexc_limit:,.0f}</code>\n"
+                            from core.exchange_manager import EXCHANGE_ICONS
+                            overview = "\n".join([
+                                f"{EXCHANGE_ICONS.get(eid, '🔸')} {eid.upper()}: ${price:,.4f}" 
+                                for eid, price in sorted(spread['all_prices'].items(), key=lambda x: x[1])
+                            ])
+                            
+                            msg = (
+                                f"📈 <b><code>{asset}</code> | Спред: {spread['spread_pct']:.2f}%</b>\n"
+                                f"🔹 <b>Long</b>  {e1.upper()}: <b>${spread['buy_price']:,.4f}</b>\n"
+                                f"🔸 <b>Short</b> {e2.upper()}: <b>${spread['sell_price']:,.4f}</b>\n\n"
+                            )
+                            if f1: msg += f"🌕 <b>Funding {e1.upper()}</b>: <code>{f1['rate']:.4f}%</code> | <b>{f1.get('interval') or '8H'}</b>\n"
+                            if f2: msg += f"🌘 <b>Funding {e2.upper()}</b>: <code>{f2['rate']:.4f}%</code> | <b>{f2.get('interval') or '8H'}</b>\n"
+                            
+                            if 'mexc' in [e1, e2]:
+                                m1 = spread['max_costs'].get(e1, 0)
+                                m2 = spread['max_costs'].get(e2, 0)
+                                mexc_limit = m1 if e1 == 'mexc' else m2
+                                rounded_mexc = round(mexc_limit / 1000) * 1000 if mexc_limit > 1000 else mexc_limit
+                                msg += f"\n🔍 <b>ДОПОЛНИТЕЛЬНАЯ ИНФА:</b>\n⚖️ <b>Макс размер MEXC</b>: <code>${rounded_mexc:,.0f}</code>\n"
+                                
+                            msg += (
+                                f"\n📝 <b>ЦЕНЫ НА ВСЕХ БИРЖАХ:</b>\n{overview}\n\n"
+                                f"💡 <i>Цель: >{user['min_spread']}% | Порог MEXC: >{user['max_position_size']} USDT</i>"
                             )
                             
-                        msg += (
-                            f"{extra_info}\n"
-                            f"📝 <b>ЦЕНЫ НА ВСЕХ БИРЖАХ:</b>\n{overview}\n\n"
-                            f"💡 <i>Цель: >{user['min_spread']}% | Порог MEXC: >{user['max_position_size']} USDT</i>"
-                        )
+                            markup = InlineKeyboardMarkup(inline_keyboard=[[
+                                InlineKeyboardButton(text=f"↗️ {e1.upper()}", url=spread['urls'].get(e1, "#")),
+                                InlineKeyboardButton(text=f"↗️ {e2.upper()}", url=spread['urls'].get(e2, "#"))
+                            ]])
+                            
+                            await bot_send_callback(user_id, msg, reply_markup=markup)
                         
-                        # Кнопки со ссылками на контракты
-                        markup = InlineKeyboardMarkup(inline_keyboard=[[
-                            InlineKeyboardButton(text=f"↗️ {e1.upper()}", url=spread['urls'].get(e1, "#")),
-                            InlineKeyboardButton(text=f"↗️ {e2.upper()}", url=spread['urls'].get(e2, "#"))
-                        ]])
+                        # Сохраняем/обновляем состояние: сбрасываем счетчик пропусков и записываем текущую пару
+                        sent_notifications[user_id][asset] = {'fails': 0, 'pair': (e1, e2)}
+                
+                # 3. Проверка на закрытие уже уведомленных активов
+                notified_assets = list(sent_notifications[user_id].keys())
+                for asset in notified_assets:
+                    state = sent_notifications[user_id][asset]
+                    spread = best_spreads_per_asset.get(asset)
+                    threshold = user['min_spread'] - HYSTERESIS_BUFFER
+                    
+                    if not spread or spread['spread_pct'] < threshold:
+                        # Актива нет или он слишком мал. Проверяем, не "лаг" ли это биржи.
+                        e1, e2 = state['pair']
                         
-                        await bot_send_callback(user_id, msg, reply_markup=markup)
-                        sent_notifications[user_id].add(spread_key)
-                
-                # Рассчитываем те спреды, которые пропали (были в sent_notifications, но нет в current_matching_keys)
-                gone_spreads = sent_notifications[user_id].difference(current_matching_keys)
-                for spread_key in gone_spreads:
-                    asset, b_ex, s_ex = spread_key
-                    msg = (
-                        f"🏁 <b>Спред закрыт!</b>\n\n"
-                        f"🔹 <b>Актив</b>: {asset}\n"
-                        f"🔌 {b_ex.upper()} ↔️ {s_ex.upper()}\n"
-                        f"✅ <i>Спред больше не соответствует вашим критериям или пропал.</i>"
-                    )
-                    await bot_send_callback(user_id, msg)
-                
-                # Обновляем состояние уведомлений
-                sent_notifications[user_id] = current_matching_keys
+                        # Если хотя бы одна из бирж, на которых был спред, сейчас не ответила - ЗАМОРАЖИВАЕМ состояние
+                        if e1 not in active_exchanges or e2 not in active_exchanges:
+                            logger.debug(f"Scan skip (lag) for {asset} because {e1 if e1 not in active_exchanges else e2} is offline")
+                            continue
+                        
+                        # Если обе биржи активны, но спреда нет - это реальный пропуск
+                        state['fails'] += 1
+                        if state['fails'] >= MISSING_THRESHOLD:
+                            msg = (
+                                f"🏁 <b>Спред закрыт!</b>\n\n"
+                                f"🔹 <b>Актив</b>: {asset}\n"
+                                f"✅ <i>Спред пропал или упал ниже порога.</i>"
+                            )
+                            await bot_send_callback(user_id, msg)
+                            del sent_notifications[user_id][asset]
+                    else:
+                        # Спред на месте и в норме - обнуляем счетчик
+                        state['fails'] = 0
+                        state['pair'] = spread['exchanges'] # Обновляем пару на случай, если лучшая пара сменилась
                     
             await asyncio.sleep(SCAN_INTERVAL)
         except Exception as e:

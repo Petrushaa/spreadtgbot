@@ -60,11 +60,13 @@ class ExchangeManager:
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
         
         all_tickers = {}
+        successful_eids = set()
         for eid, result in zip(tasks.keys(), results):
             if isinstance(result, Exception):
                 logger.error(f"Error fetching tickers from {eid}: {result}")
                 continue
             
+            successful_eids.add(eid)
             # Filter for USDT-M Perpetuals or common pairs
             filtered = {}
             for symbol, ticker in result.items():
@@ -97,7 +99,7 @@ class ExchangeManager:
                     }
             all_tickers[eid] = filtered
             
-        return all_tickers
+        return all_tickers, successful_eids
 
     async def fetch_funding_info(self, exchange_id: str, symbol: str):
         if exchange_id not in self.exchanges:

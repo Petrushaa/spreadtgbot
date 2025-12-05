@@ -10,7 +10,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = [int(id) for id in os.getenv("ADMIN_IDS", "").split(",") if id]
 
 # Scan frequency for spreads (in seconds)
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "5"))
+SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "2"))
 
 # Database path
 DB_PATH = "data/settings.db"
@@ -26,3 +26,37 @@ SUPPORTED_EXCHANGES = [
     "gate",
     "uniswapv3" # Representing DEX
 ]
+
+# Exchange Credentials
+EXCHANGE_CONFIG = {
+    "binance": {
+        "apiKey": os.getenv("BINANCE_API_KEY"),
+        "secret": os.getenv("BINANCE_API_SECRET"),
+    },
+    "okx": {
+        "apiKey": os.getenv("OKX_API_KEY"),
+        "secret": os.getenv("OKX_API_SECRET"),
+        "password": os.getenv("OKX_API_PASSWORD"),
+    },
+    "bybit": {
+        "apiKey": os.getenv("BYBIT_API_KEY"),
+        "secret": os.getenv("BYBIT_API_SECRET"),
+    },
+    "bitget": {
+        "apiKey": os.getenv("BITGET_API_KEY"),
+        "secret": os.getenv("BITGET_API_SECRET"),
+        "password": os.getenv("BITGET_API_PASSWORD"),
+    },
+    "bingx": {
+        "apiKey": os.getenv("BINGX_API_KEY"),
+        "secret": os.getenv("BINGX_API_SECRET"),
+    },
+    "mexc": {
+        "apiKey": os.getenv("MEXC_API_KEY"),
+        "secret": os.getenv("MEXC_API_SECRET"),
+    },
+    "gate": {
+        "apiKey": os.getenv("GATE_API_KEY"),
+        "secret": os.getenv("GATE_API_SECRET"),
+    },
+}

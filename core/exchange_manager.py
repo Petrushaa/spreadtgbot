@@ -1,7 +1,7 @@
 import ccxt.async_support as ccxt
 import asyncio
 import logging
-from config import SUPPORTED_EXCHANGES
+from config import SUPPORTED_EXCHANGES, EXCHANGE_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -11,7 +11,7 @@ URL_PATTERNS = {
     'okx': 'https://www.okx.com/trade-swap/{base}-usdt-sw',
     'bybit': 'https://www.bybit.com/trading/futures/usdt/{base}USDT',
     'bitget': 'https://www.bitget.com/mix/usdt/{base}USDT_UMCBL',
-    'bingx': 'https://bingx.com/futures/forward/{base}USDT/',
+    'bingx': 'https://bingx.com/ru-ru/perpetual/{base}-USDT',
     'mexc': 'https://futures.mexc.com/exchange/{base}_USDT',
     'gate': 'https://www.gate.io/futures/usdt/{base}_USDT'
 }
@@ -37,10 +37,24 @@ class ExchangeManager:
             
             try:
                 exchange_class = getattr(ccxt, exchange_id)
-                self.exchanges[exchange_id] = exchange_class({
+                
+                # Get credentials
+                config = EXCHANGE_CONFIG.get(exchange_id, {})
+                # Filter out None values
+                config = {k: v for k, v in config.items() if v}
+                
+                init_config = {
                     'enableRateLimit': True,
-                    'options': {'defaultType': 'swap'} # Focus on futures/swaps
-                })
+                    'options': {'defaultType': 'swap'}, # Focus on futures/swaps
+                    **config
+                }
+                
+                self.exchanges[exchange_id] = exchange_class(init_config)
+                
+                if config:
+                    logger.info(f"Initialized {exchange_id} with API key.")
+                else:
+                    logger.warning(f"Initialized {exchange_id} without credentials (public only).")
             except Exception as e:
                 logger.error(f"Failed to initialize exchange {exchange_id}: {e}")
 
@@ -75,8 +89,16 @@ class ExchangeManager:
                 if not market:
                     continue
                 
-                # Simple heuristic for USDT perpetuals
-                if market.get('active') and market.get('linear') and market.get('settle') == 'USDT':
+                # Strict filter for USDT-M Perpetuals
+                # Must be active, linear (USDT-margined), and type must be 'swap' (perpetual)
+                is_active = market.get('active')
+                is_linear = market.get('linear')
+                is_swap = market.get('swap') or (market.get('type') == 'swap')
+                
+                # Check quote/settle for USDT
+                is_usdt = (market.get('settle') == 'USDT') or (market.get('quote') == 'USDT')
+                
+                if is_active and is_linear and is_swap and is_usdt:
                     # Extract max position size (cost in USDT)
                     limits = market.get('limits', {})
                     max_cost = limits.get('cost', {}).get('max')
@@ -95,6 +117,7 @@ class ExchangeManager:
                         'quote': market.get('quote'),
                         'max_cost': max_cost or 0.0,
                         'contract_size': market.get('contractSize', 1.0),
+                        'volume': ticker.get('quoteVolume') or 0.0,
                         'url': URL_PATTERNS.get(eid, "").format(base=market.get('base')) if eid in URL_PATTERNS else ""
                     }
             all_tickers[eid] = filtered

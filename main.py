@@ -17,7 +17,7 @@ async def main():
     await init_db()
     
     # Start spread monitor in background
-    monitor_task = asyncio.create_task(monitor_loop(send_notification))
+    monitor_task = asyncio.create_task(monitor_loop(send_notification, dp, bot))
     # Start bot polling
     print("Бот запущен...")
     try:
